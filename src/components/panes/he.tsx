@@ -3167,11 +3167,16 @@ export const HePane: React.FC = () => {
                   setFwErr(null);
                   const vid = device?.vendorId ?? fwVid.current;
                   const pid = device?.productId ?? fwPid.current;
-                  if (vid === undefined || pid === undefined) return;
-                  fwVid.current = vid;
-                  fwPid.current = pid;
+                  if (vid !== undefined && pid !== undefined) {
+                    fwVid.current = vid;
+                    fwPid.current = pid;
+                  }
                   try {
-                    await iapEnterBoot(vid, pid);
+                    await iapEnterBoot(
+                      vid,
+                      pid,
+                      fwBoard ? iapSpecOf(fwBoard) : undefined,
+                    );
                   } catch (x) {
                     setFwErr(String(x));
                   }

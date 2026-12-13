@@ -801,10 +801,28 @@ async function requestBoot(dev: HIDDevice) {
  * 인터페이스가 아예 없어 미리 받을 수 없다). 다른 하나는 복구 — 앱이 이상해졌을 때
  * 손으로 넘겨 놓고 다시 구울 수 있다.
  */
-export async function iapEnterBoot(vid: number, pid: number) {
-  const app = findByUsage(await navigator.hid.getDevices(), vid, pid, APP_USAGE_PAGE);
-  if (!app) throw new Error('앱 인터페이스를 못 찾았다 — 이미 부트로더일 수 있다');
-  await requestBoot(app);
+export async function iapEnterBoot(
+  vid?: number,
+  pid?: number,
+  spec?: IapSpec,
+) {
+  const devices = await navigator.hid.getDevices();
+  if (vid !== undefined && pid !== undefined) {
+    const app = findByUsage(devices, vid, pid, APP_USAGE_PAGE);
+    if (app) {
+      await requestBoot(app);
+      return;
+    }
+  }
+  if (spec?.enterFromVendor) {
+    const f = spec.vendorFilter ?? spec.filter;
+    const vendor = findByUsage(devices, f.vendorId, f.productId, f.usagePage, f.usage);
+    if (vendor) {
+      await spec.enterFromVendor(vendor);
+      return;
+    }
+  }
+  throw new Error('앱 인터페이스를 못 찾았다 — 이미 부트로더일 수 있다');
 }
 
 /*

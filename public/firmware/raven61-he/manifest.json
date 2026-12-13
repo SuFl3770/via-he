@@ -1,4 +1,19 @@
 {
   "board": "RAVEN61-HE",
-  "firmwares": []
+  "firmwares": [
+    {
+      "version": "V261213R1",
+      "board": "RAVEN61-HE",
+      "date": "2026-12-13",
+      "bin": "V261213R1/raven61-he-V261213R1.bin",
+      "size": 111104,
+      "crc": "0xB425645E",
+      "notes": [
+        "RAVEN61-HE (CH32V305RBT6) 첫 배포본입니다.",
+        "61키 HE 스캔(3.44 kHz 무간섭), 8 kHz USB HS 폴링, QMK/VIA 및 래피드 트리거를 지원합니다.",
+        "61 LED IS31FL3733 RGB Matrix(단일 192 B DMA, I2C 고착 자가 복구)를 지원합니다.",
+        "저지연 필터(ACC=1, DEADBAND=0, RT_MIN=6)를 적용했습니다."
+      ]
+    }
+  ]
 }
