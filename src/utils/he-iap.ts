@@ -292,6 +292,168 @@ function le16(a: Uint8Array, off: number) {
   return a[off] | (a[off + 1] << 8);
 }
 
+/* ── raven61-he 순정 부트로더 (19F5:FF11 / 0xFF00, 512 B 리포트) ──────── */
+const R61_VID = 0x19f5;
+const R61_PID = 0xff11;
+const R61_USAGE_PAGE = 0xff00;
+const R61_FILTER = {
+  vendorId: R61_VID,
+  productId: R61_PID,
+  usagePage: R61_USAGE_PAGE,
+};
+
+const R61_REPORT_LEN = 512;
+const R61_CHUNK = 32;
+const R61_PAGE = 256;
+const R61_APP_BASE = 0x5000;
+const R61_MAX_IMAGE = 0x40000 - R61_APP_BASE;
+const R61_APP_ID_OFF = 0x20000 - R61_APP_BASE;
+const R61_APP_ID_VAL = 0xfed019f5;
+const R61_GLOBAL_OFF = 0x20100 - R61_APP_BASE;
+const R61_FLASH_ALIAS = 0x08000000;
+
+function r61Le32(a: Uint8Array, off: number) {
+  return (
+    ((a[off] ?? 0) |
+      ((a[off + 1] ?? 0) << 8) |
+      ((a[off + 2] ?? 0) << 16) |
+      ((a[off + 3] ?? 0) << 24)) >>>
+    0
+  );
+}
+
+function r61CheckImage(image: Uint8Array) {
+  if (image.length === 0) {
+    throw new Error('빈 이미지 파일이다');
+  }
+  if (image.length > R61_MAX_IMAGE) {
+    throw new Error(`이미지가 너무 크다 (${image.length} > ${R61_MAX_IMAGE} B)`);
+  }
+  if (
+    image.length < R61_APP_ID_OFF + 4 ||
+    r61Le32(image, R61_APP_ID_OFF) !== R61_APP_ID_VAL
+  ) {
+    throw new Error(
+      'Raven61 이미지가 아니다 (0x1B000 신원 워드 0xFED019F5 없음 — raven61-he-tag.bin 을 선택하세요)',
+    );
+  }
+  if (image.length > R61_GLOBAL_OFF && (image[R61_GLOBAL_OFF] & 0x01) !== 0) {
+    throw new Error('전역 설정 블록(0x1B100)의 업데이트 비트가 켜져 있다');
+  }
+  const end = R61_APP_BASE + image.length;
+  let atBase = 0;
+  let below = 0;
+  for (let at = 4; at + 4 <= Math.min(image.length, 0x1e0); at += 4) {
+    const w = r61Le32(image, at);
+    if (w === 0 || (w & 1) !== 0) continue;
+    const addr =
+      w >= R61_FLASH_ALIAS && w < R61_FLASH_ALIAS + end ? w - R61_FLASH_ALIAS : w;
+    if (addr >= R61_APP_BASE && addr < end) atBase++;
+    else if (addr < R61_APP_BASE) below++;
+  }
+  if (below > 2 && below > atBase) {
+    throw new Error('0x5000 기준으로 링크된 이미지가 아니다 (벡터 주소가 0x5000 아래)');
+  }
+}
+
+async function r61Xfer(
+  dev: HIDDevice,
+  packet: Uint8Array,
+  timeoutMs = 2000,
+): Promise<Uint8Array> {
+  const got = new Promise<Uint8Array>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      dev.removeEventListener('inputreport', on);
+      reject(new Error(`부트로더 응답 없음 (cmd 0x${packet[0].toString(16)})`));
+    }, timeoutMs);
+
+    const on = (e: HIDInputReportEvent) => {
+      clearTimeout(timer);
+      dev.removeEventListener('inputreport', on);
+      resolve(new Uint8Array(e.data.buffer));
+    };
+    dev.addEventListener('inputreport', on);
+  });
+
+  await dev.sendReport(0, packet);
+  const rsp = await got;
+  if (rsp[0] !== 0 || rsp[1] !== 0) {
+    throw new Error(
+      `부트로더 거부 (cmd 0x${packet[0].toString(16)}, rsp ${rsp[0].toString(16)} ${rsp[1].toString(16)})`,
+    );
+  }
+  return rsp;
+}
+
+function r61ChunkPacket(cmd: number, off: number, data: Uint8Array): Uint8Array {
+  const p = new Uint8Array(R61_REPORT_LEN);
+  p[0] = cmd;
+  p[1] = data.length;
+  p[2] = off & 0xff;
+  p[3] = (off >>> 8) & 0xff;
+  p[4] = (off >>> 16) & 0xff;
+  p[5] = (off >>> 24) & 0xff;
+  p.set(data, 6);
+  return p;
+}
+
+async function r61Program(
+  dev: HIDDevice,
+  image: Uint8Array,
+  onProgress?: (p: IapProgress) => void,
+) {
+  const size = Math.ceil(image.length / R61_PAGE) * R61_PAGE;
+  const padded = new Uint8Array(size).fill(0xff);
+  padded.set(image);
+
+  /* 0x81: 쓰기·검증 주소를 0x08005000 으로 리셋, 플래시 언락 */
+  const begin = new Uint8Array(R61_REPORT_LEN);
+  begin.set([0x81, 0x07, 0xf5, 0x19, 0x11, 0xff, 0x00]);
+  await r61Xfer(dev, begin, 2000);
+
+  const totalWork = padded.length * 2;
+
+  /* 0x80 쓰기 패스 (0~50%) */
+  for (let off = 0; off < padded.length; off += R61_CHUNK) {
+    try {
+      await r61Xfer(
+        dev,
+        r61ChunkPacket(0x80, off, padded.subarray(off, off + R61_CHUNK)),
+        2000,
+      );
+    } catch (e) {
+      throw new Error(
+        `쓰기 0x${off.toString(16)} 실패 (${e instanceof Error ? e.message : String(e)}) — ` +
+          `USB 를 뽑고 Esc 를 누른 채 다시 꽂아 재시도하세요`,
+      );
+    }
+    if (onProgress && (off % 1024 === 0 || off + R61_CHUNK >= padded.length)) {
+      onProgress({phase: 'write', sent: off + R61_CHUNK, total: totalWork});
+    }
+  }
+
+  /* 0x82 검증 패스 (50~100%) */
+  for (let off = 0; off < padded.length; off += R61_CHUNK) {
+    await r61Xfer(
+      dev,
+      r61ChunkPacket(0x82, off, padded.subarray(off, off + R61_CHUNK)),
+      2000,
+    );
+    if (onProgress && (off % 1024 === 0 || off + R61_CHUNK >= padded.length)) {
+      onProgress({
+        phase: 'write',
+        sent: padded.length + off + R61_CHUNK,
+        total: totalWork,
+      });
+    }
+  }
+
+  /* 0x83 완료: 부트로더는 응답 없이 바로 앱으로 점프한다 */
+  const finish = new Uint8Array(R61_REPORT_LEN);
+  finish.set([0x83, 0x01, 0x00, 0x00, 0x00]);
+  await dev.sendReport(0, finish).catch(() => {});
+}
+
 /* ── 앱 (0xFF60) ──────────────────────────────────────────────────────── */
 const APP_USAGE_PAGE = 0xff60;
 const APP_CMD_BOOT = 0x0b; /* VIA 의 id_bootloader_jump 와 같은 자리 */
@@ -407,7 +569,7 @@ function findByUsage(devices: HIDDevice[], vid: number, pid: number, page: numbe
  *
  * 굽는 쪽(iapFlash)은 이 표만 보고 움직인다. 새 보드가 생기면 여기 한 줄이다.
  */
-export type IapId = 'wish60' | 'wish61' | 'wish40';
+export type IapId = 'wish60' | 'wish61' | 'wish40' | 'raven61';
 
 export type IapSpec = {
   id: IapId;
@@ -488,6 +650,13 @@ export const IAP_SPECS: Record<IapId, IapSpec> = {
       if (!d.opened) await d.open();
       await w61Xfer(d, [0x08, 0x01], undefined, 1500);
     },
+  },
+  raven61: {
+    id: 'raven61',
+    filter: R61_FILTER,
+    checkImage: (img) => r61CheckImage(img),
+    isBootloader: async () => true,
+    program: (d, img, p) => r61Program(d, img, p),
   },
 };
 

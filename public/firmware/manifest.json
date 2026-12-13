@@ -18,6 +18,12 @@
       "name": "WISH40 HE",
       "dir": "wish40-he",
       "iap": "wish40"
+    },
+    {
+      "id": "RAVEN61-HE",
+      "name": "RAVEN61 HE",
+      "dir": "raven61-he",
+      "iap": "raven61"
     }
   ]
 }
