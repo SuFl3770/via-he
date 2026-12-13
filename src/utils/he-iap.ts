@@ -301,6 +301,13 @@ const R61_FILTER = {
   productId: R61_PID,
   usagePage: R61_USAGE_PAGE,
 };
+/* 순정 Raven61 앱 설정 인터페이스 (MI_01, 64 B 입출력, Usage Page 0x0001 / Usage 0x0000) */
+const R61_VENDOR_FILTER = {
+  vendorId: R61_VID,
+  productId: 0xfed0,
+  usagePage: 0x0001,
+  usage: 0x0000,
+};
 
 const R61_REPORT_LEN = 512;
 const R61_CHUNK = 32;
@@ -454,6 +461,21 @@ async function r61Program(
   await dev.sendReport(0, finish).catch(() => {});
 }
 
+async function r61EnterFromVendor(dev: HIDDevice) {
+  if (!dev.opened) await dev.open();
+  /*
+   * 순정 Raven61 앱 -> 부트로더(19F5:FF11) 진입 패킷 (64 B, reportId 0):
+   *   5F 06 00 00 01 00 00 00 51
+   *   globalSettings(0x06) 오프셋 0에 0x51(헤더 0x50 | 업데이트 비트 0x01)을 쓰고 리셋한다.
+   */
+  const pkt = new Uint8Array(64);
+  pkt[0] = 0x5f;
+  pkt[1] = 0x06;
+  pkt[4] = 0x01;
+  pkt[8] = 0x51;
+  await dev.sendReport(0, pkt);
+}
+
 /* ── 앱 (0xFF60) ──────────────────────────────────────────────────────── */
 const APP_USAGE_PAGE = 0xff60;
 const APP_CMD_BOOT = 0x0b; /* VIA 의 id_bootloader_jump 와 같은 자리 */
@@ -547,13 +569,21 @@ export type IapProgress = {
   total: number;
 };
 
-function findByUsage(devices: HIDDevice[], vid: number, pid: number, page: number) {
+function findByUsage(
+  devices: HIDDevice[],
+  vid: number,
+  pid: number,
+  page: number,
+  usage?: number,
+) {
   return (
     devices.find(
       (d) =>
         d.vendorId === vid &&
         d.productId === pid &&
-        d.collections.some((c) => c.usagePage === page),
+        d.collections.some(
+          (c) => c.usagePage === page && (usage === undefined || c.usage === usage),
+        ),
     ) ?? null
   );
 }
@@ -573,7 +603,9 @@ export type IapId = 'wish60' | 'wish61' | 'wish40' | 'raven61';
 
 export type IapSpec = {
   id: IapId;
-  filter: {vendorId: number; productId: number; usagePage: number};
+  filter: {vendorId: number; productId: number; usagePage: number; usage?: number};
+  /* 부트로더와 순정 앱의 VID/PID/usagePage 가 다를 때 순정 앱 매칭용 필터 */
+  vendorFilter?: {vendorId: number; productId: number; usagePage: number; usage?: number};
 
   /* 이미지가 이 보드 것인지 — 굽기 전에 막는다 */
   checkImage: (image: Uint8Array) => void;
@@ -654,9 +686,11 @@ export const IAP_SPECS: Record<IapId, IapSpec> = {
   raven61: {
     id: 'raven61',
     filter: R61_FILTER,
+    vendorFilter: R61_VENDOR_FILTER,
     checkImage: (img) => r61CheckImage(img),
     isBootloader: async () => true,
     program: (d, img, p) => r61Program(d, img, p),
+    enterFromVendor: (d) => r61EnterFromVendor(d),
   },
 };
 
@@ -665,7 +699,9 @@ export function iapSpecOf(board?: {iap?: IapId} | null): IapSpec {
 }
 
 /* "장치 승인" 과 부트로더 선택 창이 같이 쓴다 — 어느 보드든 목록에 떠야 한다 */
-export const IAP_FILTERS = Object.values(IAP_SPECS).map((v) => v.filter);
+export const IAP_FILTERS = Object.values(IAP_SPECS).flatMap((v) =>
+  v.vendorFilter ? [v.filter, v.vendorFilter] : [v.filter],
+);
 
 async function w60Xfer(
   dev: HIDDevice,
@@ -824,9 +860,11 @@ export async function iapFindVendorApp(): Promise<IapSpec | null> {
   const devices = await navigator.hid.getDevices();
   for (const spec of Object.values(IAP_SPECS)) {
     if (!spec.enterFromVendor) continue; /* 개조 경로가 없는 보드 */
-    const f = spec.filter;
-    const dev = findByUsage(devices, f.vendorId, f.productId, f.usagePage);
+    const f = spec.vendorFilter ?? spec.filter;
+    const dev = findByUsage(devices, f.vendorId, f.productId, f.usagePage, f.usage);
     if (!dev) continue;
+    /* vendorFilter 가 부트로더와 별도면 해당 인터페이스 존재 자체가 순정 앱이다 */
+    if (spec.vendorFilter) return spec;
     try {
       if (!(await spec.isBootloader(dev))) return spec;
     } catch {
@@ -882,8 +920,14 @@ export async function iapPresentSpec(): Promise<IapSpec | null> {
 async function enterFromVendor(spec: IapSpec, image: Uint8Array,
                                onProgress?: (p: IapProgress) => void) {
   if (!spec.enterFromVendor) return false;
-  const f = spec.filter;
-  const dev = findByUsage(await navigator.hid.getDevices(), f.vendorId, f.productId, f.usagePage);
+  const f = spec.vendorFilter ?? spec.filter;
+  const dev = findByUsage(
+    await navigator.hid.getDevices(),
+    f.vendorId,
+    f.productId,
+    f.usagePage,
+    f.usage,
+  );
   if (!dev) return false;
 
   onProgress?.({phase: 'boot', sent: 0, total: image.length});
